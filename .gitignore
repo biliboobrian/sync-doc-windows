@@ -1,0 +1,3 @@
+dist/
+*.syso
+winres/icon.png
