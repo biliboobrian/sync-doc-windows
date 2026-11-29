@@ -1,0 +1,70 @@
+name: Build SyncDoc.exe
+
+# Builds SyncDoc.exe on every push / PR (downloadable artifact).
+# On a version tag vX.Y.Z, publishes it in a GitHub Release.
+#
+# The sync engine integration test runs against the server image from Docker Hub
+# (variable DOCKERHUB_USERNAME, defaults to the GitHub owner); it is skipped if
+# the image is not available yet.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - id: version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then v="${GITHUB_REF_NAME#v}"; else v="0.0.${GITHUB_RUN_NUMBER}"; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Start a SyncDoc server for the integration test
+        continue-on-error: true
+        run: |
+          docker run -d --name syncdoc -p 8080:8080 \
+            -e SYNCDOC_ADMIN_USER=admin -e SYNCDOC_ADMIN_PASSWORD=password123 \
+            docker.io/${{ vars.DOCKERHUB_USERNAME || github.repository_owner }}/syncdoc-server:latest
+          for i in $(seq 1 30); do curl -fs http://localhost:8080/healthz && break; sleep 1; done
+          curl -fs http://localhost:8080/healthz
+          echo "SYNCDOC_TEST_URL=http://localhost:8080" >> "$GITHUB_ENV"
+
+      - name: Vet & test
+        env:
+          SYNCDOC_TEST_USER: admin
+          SYNCDOC_TEST_PASSWORD: password123
+        run: |
+          go vet ./internal/...
+          GOOS=windows go vet ./...
+          go test -v ./internal/...
+
+      - name: Build
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          sh build.sh
+          mv dist/SyncDoc.exe "dist/SyncDoc-${VERSION}.exe"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SyncDoc-windows-${{ steps.version.outputs.version }}
+          path: dist/SyncDoc-*.exe
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/SyncDoc-*.exe
+          generate_release_notes: true
