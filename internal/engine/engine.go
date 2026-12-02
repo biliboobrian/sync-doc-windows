@@ -71,6 +71,7 @@ type Engine struct {
 	// per-cycle bookkeeping (only touched by the sync goroutine)
 	failures []string
 	again    bool // something changed during the cycle: run again soon
+	readonly int  // local changes not sent because the folder is read-only
 }
 
 func New(opt Options) *Engine {
@@ -312,7 +313,7 @@ func (e *Engine) conflictRename(abs string) error {
 
 // SyncOnce pulls remote changes, then pushes local ones.
 func (e *Engine) SyncOnce(ctx context.Context) error {
-	e.failures, e.again = nil, false
+	e.failures, e.again, e.readonly = nil, false, 0
 	fi, err := os.Stat(e.root)
 	if err != nil || !fi.IsDir() {
 		return fmt.Errorf("dossier introuvable : %s", e.root)
@@ -338,9 +339,17 @@ func (e *Engine) SyncOnce(ctx context.Context) error {
 		e.again = true
 		return fmt.Errorf("%d élément(s) non synchronisé(s), nouvel essai bientôt", n)
 	}
-	e.setStatus(Idle, "À jour")
+	if e.readonly > 0 {
+		e.setStatus(Idle, fmt.Sprintf("À jour · %d modification(s) locale(s) non envoyée(s) : dossier en lecture seule", e.readonly))
+	} else {
+		e.setStatus(Idle, "À jour")
+	}
 	return nil
 }
+
+// ReadOnly returns the number of local changes left aside by the last cycle
+// because they are in read-only folders.
+func (e *Engine) ReadOnly() int { return e.readonly }
 
 func (e *Engine) pull(ctx context.Context) error {
 	// changes that failed last time, folders first
@@ -367,12 +376,18 @@ func (e *Engine) pull(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		if r.Perms != nil || r.Admin {
+			e.st.Perms = newPerms(r.Admin, r.Perms)
+		}
+		var present map[string]bool
 		if r.Reset {
-			e.opt.Logf("server asked for a full resync")
-			e.st.Cursor = 0
-			continue
+			e.opt.Logf("full resync (rights changed or server restored)")
+			present = make(map[string]bool, len(r.Changes))
 		}
 		for _, ch := range r.Changes {
+			if present != nil {
+				present[ch.Path] = true
+			}
 			if err := e.applyRemote(ctx, ch); err != nil {
 				if fatal(err) {
 					return err
@@ -383,6 +398,11 @@ func (e *Engine) pull(ctx context.Context) error {
 			}
 			delete(e.st.Retry, ch.Path)
 		}
+		if present != nil {
+			if err := e.reconcile(present, r.Restore); err != nil {
+				return err
+			}
+		}
 		e.st.Cursor = r.Cursor
 		e.cursor.Store(r.Cursor)
 		if !r.More {
@@ -390,6 +410,35 @@ func (e *Engine) pull(ctx context.Context) error {
 		}
 		_ = e.st.save(e.opt.StateFile)
 	}
+}
+
+// reconcile handles what a full snapshot does not mention any more.
+// After a change of rights it is gone for us: removed locally, unless edited
+// here. After a server restore it was lost by the server: forgotten, so that
+// the push uploads it again.
+func (e *Engine) reconcile(present map[string]bool, restore bool) error {
+	var gone []string
+	for p := range e.st.Files {
+		if !present[p] {
+			gone = append(gone, p)
+		}
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(gone))) // children first
+	for _, p := range gone {
+		if restore {
+			delete(e.st.Files, p)
+			continue
+		}
+		ch := Entry{Path: p, Deleted: true}
+		if err := e.applyRemoteDelete(ch, e.local(p), e.st.Files[p]); err != nil {
+			if fatal(err) {
+				return err
+			}
+			e.fail(p, err)
+			e.st.Retry[p] = ch
+		}
+	}
+	return nil
 }
 
 func (e *Engine) applyRemote(ctx context.Context, ch Entry) error {
@@ -595,11 +644,20 @@ func (e *Engine) push(ctx context.Context) error {
 		seen[rel] = true
 		if d.IsDir() {
 			if st := e.st.Files[rel]; st == nil || !st.Dir {
+				if !e.st.CanWrite(rel) {
+					e.readonly++ // a new folder where we may not write: stays local
+					e.markSeenTree(rel, seen)
+					return filepath.SkipDir
+				}
 				if err := e.api.Mkdir(ctx, rel); err != nil {
 					if fatal(err) {
 						return err
 					}
-					e.fail(rel, err)
+					if errors.Is(err, ErrForbidden) {
+						e.readonly++
+					} else {
+						e.fail(rel, err)
+					}
 					e.markSeenTree(rel, seen)
 					return filepath.SkipDir
 				}
@@ -650,10 +708,22 @@ func (e *Engine) push(ctx context.Context) error {
 	for _, p := range goneFiles {
 		st := e.st.Files[p]
 		base := st.Hash
+		if !e.st.CanRemove(p) {
+			if err := e.restore(ctx, p, st); err != nil {
+				return err
+			}
+			kept[p] = true
+			continue
+		}
 		e.setStatus(Syncing, "✕ "+filepath.Base(p))
 		err := e.api.Delete(ctx, p, &base)
 		var ce *ConflictError
 		switch {
+		case errors.Is(err, ErrForbidden):
+			if err := e.restore(ctx, p, st); err != nil {
+				return err
+			}
+			kept[p] = true
 		case err == nil, errors.Is(err, ErrNotFound):
 			delete(e.st.Files, p)
 		case errors.As(err, &ce) && ce.Current != nil && !ce.Current.Dir:
@@ -688,9 +758,19 @@ func (e *Engine) push(ctx context.Context) error {
 		if hasKept {
 			continue
 		}
+		if !e.st.CanRemove(p) {
+			e.readonly++
+			_ = os.MkdirAll(e.local(p), 0o755) // read-only folder: put it back
+			continue
+		}
 		err := e.api.Delete(ctx, p, nil)
 		if err == nil || errors.Is(err, ErrNotFound) {
 			e.st.forgetTree(p)
+			continue
+		}
+		if errors.Is(err, ErrForbidden) {
+			e.readonly++
+			_ = os.MkdirAll(e.local(p), 0o755)
 			continue
 		}
 		if fatal(err) {
@@ -699,6 +779,20 @@ func (e *Engine) push(ctx context.Context) error {
 		e.fail(p, err)
 	}
 	return nil
+}
+
+// restore brings back the server version of a file deleted or edited locally
+// in a read-only folder.
+func (e *Engine) restore(ctx context.Context, p string, st *FileState) error {
+	e.readonly++
+	e.opt.Logf("%s: read-only, server version restored", p)
+	delete(e.st.Files, p) // recorded again by the download
+	err := e.download(ctx, Entry{Path: p, Hash: st.Hash, Size: st.Size, Mtime: st.Mtime}, e.local(p))
+	if err != nil && !fatal(err) {
+		e.fail(p, err)
+		return nil
+	}
+	return err
 }
 
 func (e *Engine) markSeenTree(rel string, seen map[string]bool) {
@@ -720,6 +814,11 @@ func (e *Engine) pushFile(ctx context.Context, rel, abs string, fi fs.FileInfo) 
 		e.again = true // probably still being written
 		return nil
 	}
+	writable := e.st.CanWrite(rel)
+	if !writable && (st == nil || st.Dir) {
+		e.readonly++ // new file in a read-only folder: stays local only
+		return nil
+	}
 	hash, err := hashFile(abs)
 	if err != nil {
 		return err
@@ -727,6 +826,14 @@ func (e *Engine) pushFile(ctx context.Context, rel, abs string, fi fs.FileInfo) 
 	if st != nil && !st.Dir && st.Hash == hash { // touched but identical
 		e.record(rel, fi, hash)
 		return nil
+	}
+	if !writable {
+		// Edited in a read-only folder: keep the edit as a local copy and put
+		// the server version back.
+		if err := e.conflictRename(abs); err != nil {
+			return err
+		}
+		return e.restore(ctx, rel, st)
 	}
 	base := ""
 	if st != nil && !st.Dir {
@@ -740,6 +847,10 @@ func (e *Engine) pushFile(ctx context.Context, rel, abs string, fi fs.FileInfo) 
 	_, err = e.api.Upload(ctx, rel, f, fi.Size(), msTime(fi), hash, &base)
 	f.Close()
 
+	if errors.Is(err, ErrForbidden) { // rights changed since the last pull
+		e.readonly++
+		return nil
+	}
 	var ce *ConflictError
 	if errors.As(err, &ce) {
 		cur := ce.Current

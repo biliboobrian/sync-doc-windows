@@ -28,15 +28,22 @@ type Entry struct {
 }
 
 type ChangesResp struct {
-	Cursor  int64   `json:"cursor"`
-	More    bool    `json:"more"`
+	Cursor int64 `json:"cursor"`
+	More   bool  `json:"more"`
+	// Reset: Changes is a full snapshot of what the user can see (rights
+	// changed, or the server was restored from a backup when Restore is set).
 	Reset   bool    `json:"reset"`
+	Restore bool    `json:"restore"`
 	Changes []Entry `json:"changes"`
+	// The user's rights (absent with servers older than 0.2: no restriction).
+	Admin bool       `json:"admin"`
+	Perms []PermRule `json:"perms"`
 }
 
 var (
 	ErrUnauthorized = errors.New("session expirée, reconnectez-vous")
 	ErrNotFound     = errors.New("introuvable sur le serveur")
+	ErrForbidden    = errors.New("dossier en lecture seule")
 )
 
 // ConflictError is returned when the server version differs from the expected base.
@@ -105,6 +112,8 @@ func check(resp *http.Response) error {
 	switch resp.StatusCode {
 	case 401:
 		return ErrUnauthorized
+	case 403:
+		return ErrForbidden
 	case 404:
 		return ErrNotFound
 	case 409:

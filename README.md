@@ -44,6 +44,15 @@ Pour copier l'application, il suffit de mettre `SyncDoc.exe` où vous voulez, pa
   - Côté serveur, les fichiers supprimés ou écrasés restent 30 jours dans la corbeille.
 - **Déplacements** : quand un fichier déplacé existe déjà localement avec le même contenu, il est copié sur place
   au lieu d'être retéléchargé.
+- **Dossiers en lecture seule** (droits donnés sur le serveur) : ils sont synchronisés normalement, mais rien n'y est envoyé.
+  - Une modification locale est gardée sous forme de copie `(conflit …)`, puis l'original est restauré.
+  - Une suppression locale est annulée.
+  - Un nouveau fichier reste uniquement local.
+
+  L'état l'indique : « À jour · N modification(s) non envoyée(s) : dossier en lecture seule ». Si un accès est
+  retiré, les fichiers concernés disparaissent de l'appareil, sauf ceux modifiés localement.
+- **Photos et vidéos** : elles s'ouvrent depuis l'Explorateur avec la visionneuse de Windows. La visionneuse intégrée
+  de SyncDoc est dans l'interface web (menu **Ouvrir l'interface web**).
 - **Jeton** : il est chiffré avec DPAPI (lisible seulement par votre compte Windows) dans `%APPDATA%\SyncDoc\config.json`.
   L'état de synchronisation est dans `state.json` et le journal dans `syncdoc.log`.
 
@@ -63,9 +72,11 @@ Sans Go, Docker suffit :
 
 ## Tests
 
-Le moteur de synchronisation (`internal/engine`) est indépendant de Windows. Son test d'intégration fait travailler
-deux clients contre un vrai serveur. Il couvre la création, la modification, le conflit, le déplacement, la
-suppression et le garde-fou anti-suppression massive :
+Le moteur de synchronisation (`internal/engine`) est indépendant de Windows. Ses tests d'intégration tournent contre
+un vrai serveur, avec un compte administrateur :
+
+- deux clients : création, modification, conflit, déplacement, suppression et garde-fou anti-suppression massive ;
+- un dossier partagé en lecture seule, puis en écriture, puis retiré.
 
 ```sh
 docker run -d --name sdtest -p 18080:8080 -e SYNCDOC_ADMIN_USER=admin -e SYNCDOC_ADMIN_PASSWORD=password123 syncdoc-server

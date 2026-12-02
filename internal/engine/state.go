@@ -24,6 +24,8 @@ type State struct {
 	Files  map[string]*FileState `json:"files"`
 	// Remote changes that could not be applied yet (file locked, disk full...).
 	Retry map[string]Entry `json:"retry,omitempty"`
+	// The user's rights, as last sent by the server (nil: no restriction).
+	Perms *Perms `json:"perms,omitempty"`
 }
 
 func loadState(file, server, root string) *State {
@@ -58,6 +60,87 @@ func (s *State) save(file string) error {
 	}
 	return os.Rename(tmp, file)
 }
+
+// ---------- rights ----------
+
+// Level is an access level on a folder and its content.
+type Level int
+
+const (
+	LevelNone Level = iota
+	LevelRead
+	LevelWrite
+)
+
+var levelNames = []string{"none", "read", "write"}
+
+func (l Level) MarshalJSON() ([]byte, error) {
+	if l < LevelNone || l > LevelWrite {
+		l = LevelNone
+	}
+	return json.Marshal(levelNames[l])
+}
+
+func (l *Level) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return err
+	}
+	*l = LevelNone
+	for i, n := range levelNames {
+		if n == s {
+			*l = Level(i)
+		}
+	}
+	return nil
+}
+
+// PermRule: the user has Level on Path and below, down to a deeper rule.
+type PermRule struct {
+	Path  string `json:"path"`
+	Level Level  `json:"level"`
+}
+
+type Perms struct {
+	Admin bool             `json:"admin,omitempty"`
+	At    map[string]Level `json:"at,omitempty"`
+}
+
+func newPerms(admin bool, rules []PermRule) *Perms {
+	p := &Perms{Admin: admin, At: map[string]Level{}}
+	for _, r := range rules {
+		p.At[r.Path] = r.Level
+	}
+	return p
+}
+
+func parentPath(p string) string {
+	if i := strings.LastIndexByte(p, '/'); i >= 0 {
+		return p[:i]
+	}
+	return ""
+}
+
+// Level returns the user's access level on p ("" = root).
+func (s *State) Level(p string) Level {
+	if s.Perms == nil || s.Perms.Admin {
+		return LevelWrite
+	}
+	for q := p; ; q = parentPath(q) {
+		if l, ok := s.Perms.At[q]; ok {
+			return l
+		}
+		if q == "" {
+			return LevelNone
+		}
+	}
+}
+
+func (s *State) CanRead(p string) bool  { return s.Level(p) >= LevelRead }
+func (s *State) CanWrite(p string) bool { return s.Level(p) >= LevelWrite }
+
+// CanRemove: deleting or moving p changes its parent folder too.
+func (s *State) CanRemove(p string) bool { return s.CanWrite(p) && s.CanWrite(parentPath(p)) }
 
 // forgetTree removes p and everything below it.
 func (s *State) forgetTree(p string) {
