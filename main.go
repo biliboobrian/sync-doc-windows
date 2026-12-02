@@ -199,6 +199,13 @@ func (a *App) onConflict(p string) {
 	})
 }
 
+func (a *App) onRootChanged(root string) {
+	a.mw.Synchronize(func() {
+		_ = a.ni.ShowInfo("Dossier du serveur modifié",
+			"Votre compte synchronise maintenant le dossier « "+root+" ». Vos fichiers locaux y sont fusionnés.")
+	})
+}
+
 func baseName(p string) string {
 	if i := strings.LastIndexAny(p, `\/`); i >= 0 {
 		return p[i+1:]
@@ -222,14 +229,15 @@ func (a *App) startEngine() {
 	}
 	host, _ := os.Hostname()
 	e := engine.New(engine.Options{
-		Server:     a.cfg.Server,
-		Token:      a.cfg.Token,
-		Root:       a.cfg.Folder,
-		StateFile:  stateFile(),
-		Device:     host,
-		OnStatus:   a.onStatus,
-		OnConflict: a.onConflict,
-		Logf:       log.Printf,
+		Server:        a.cfg.Server,
+		Token:         a.cfg.Token,
+		Root:          a.cfg.Folder,
+		StateFile:     stateFile(),
+		Device:        host,
+		OnStatus:      a.onStatus,
+		OnConflict:    a.onConflict,
+		OnRootChanged: a.onRootChanged,
+		Logf:          log.Printf,
 	})
 	e.SetPaused(a.cfg.Paused)
 	ctx, cancel := context.WithCancel(context.Background())

@@ -32,6 +32,9 @@ type ChangesResp struct {
 	More    bool    `json:"more"`
 	Reset   bool    `json:"reset"`
 	Changes []Entry `json:"changes"`
+	// Set with Reset when an admin moved the account to another server folder.
+	RootChanged bool   `json:"rootChanged"`
+	Root        string `json:"root"`
 }
 
 var (
@@ -163,6 +166,7 @@ func (c *Client) Logout(ctx context.Context) error {
 
 type Me struct {
 	Username string `json:"username"`
+	Root     string `json:"root"` // folder of the account on the server
 	Files    int64  `json:"files"`
 	Bytes    int64  `json:"bytes"`
 }
