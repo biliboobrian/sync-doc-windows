@@ -48,8 +48,10 @@ type Options struct {
 	// Optional callbacks, called from engine goroutines.
 	OnStatus   func(Status)
 	OnConflict func(localPath string)
-	Logf       func(format string, args ...any)
-	PollWait   int // long-poll duration in seconds (default 60)
+	// OnRootChanged is called when the account now syncs another server folder.
+	OnRootChanged func(root string)
+	Logf          func(format string, args ...any)
+	PollWait      int // long-poll duration in seconds (default 60)
 }
 
 type Engine struct {
@@ -368,8 +370,22 @@ func (e *Engine) pull(ctx context.Context) error {
 			return err
 		}
 		if r.Reset {
-			e.opt.Logf("server asked for a full resync")
 			e.st.Cursor = 0
+			if r.RootChanged {
+				// Everything we knew describes the old server folder. Forget it so
+				// that local files are merged into the new one: identical files are
+				// recognised, different ones become conflict copies, the others are
+				// uploaded. Nothing local is deleted.
+				e.opt.Logf("the account now uses the server folder %q: full resync", r.Root)
+				e.st.Files = map[string]*FileState{}
+				e.st.Retry = map[string]Entry{}
+				_ = e.st.save(e.opt.StateFile)
+				if e.opt.OnRootChanged != nil {
+					e.opt.OnRootChanged(r.Root)
+				}
+			} else {
+				e.opt.Logf("server asked for a full resync")
+			}
 			continue
 		}
 		for _, ch := range r.Changes {

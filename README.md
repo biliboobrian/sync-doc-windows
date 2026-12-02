@@ -42,6 +42,10 @@ Pour copier l'application, il suffit de mettre `SyncDoc.exe` où vous voulez, pa
   - Les téléchargements passent par un fichier temporaire, puis sont renommés de façon atomique.
   - Si le dossier local devient vide (disque débranché, par exemple), SyncDoc **refuse** de supprimer les fichiers du serveur.
   - Côté serveur, les fichiers supprimés ou écrasés restent 30 jours dans la corbeille.
+- **Changement de dossier serveur** : si un administrateur attribue un autre dossier au compte (page Utilisateurs
+  du serveur), SyncDoc le détecte, affiche une notification et resynchronise entièrement. Les fichiers locaux sont
+  fusionnés dans le nouveau dossier : identiques, ils sont reconnus ; différents, ils deviennent des copies en conflit ;
+  rien n'est supprimé.
 - **Déplacements** : quand un fichier déplacé existe déjà localement avec le même contenu, il est copié sur place
   au lieu d'être retéléchargé.
 - **Jeton** : il est chiffré avec DPAPI (lisible seulement par votre compte Windows) dans `%APPDATA%\SyncDoc\config.json`.
